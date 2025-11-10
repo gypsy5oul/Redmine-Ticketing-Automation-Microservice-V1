@@ -14,8 +14,10 @@ services:
   # ============================================================================
 
   # Kong Database (Separate PostgreSQL for Kong + Konga)
+  # NOTE: Using PostgreSQL 13 for Konga compatibility
+  # Konga doesn't support PostgreSQL 15's authentication method
   kong-database:
-    image: postgres:15-alpine
+    image: postgres:13-alpine
     container_name: kong-database
     environment:
       POSTGRES_USER: kong
@@ -92,6 +94,7 @@ services:
       start_period: 30s
 
   # Kong UI (Konga) - Web-based Kong Admin Interface
+  # Alternative: Use latest or try pantsel/konga:latest if 0.14.9 has issues
   konga:
     image: pantsel/konga:0.14.9
     container_name: konga-ui
