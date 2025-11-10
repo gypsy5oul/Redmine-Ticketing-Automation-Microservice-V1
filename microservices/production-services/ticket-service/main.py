@@ -26,12 +26,19 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any
 
 # FastAPI
-from fastapi import FastAPI, Depends, HTTPException, status, Query, Request
+from fastapi import FastAPI, Depends, HTTPException, status, Query, Request, Header, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings
 
 # Add shared module to path
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+SHARED_PATH = os.path.abspath(os.path.join(CURRENT_DIR, "..", "..", "shared"))
+if SHARED_PATH not in sys.path:
+    sys.path.append(SHARED_PATH)
+
+# Import smart routing module
+from smart_routing import smart_route_ticket, rule_based_routing
 
 # Import shared auth and logging utilities
 from shared.auth_utils import (
@@ -57,6 +64,22 @@ from passlib.context import CryptContext
 
 # Redis
 import redis
+
+# Shared models
+from shared.models.ticket import (
+    TicketHistory,
+    TicketStatus,
+    TicketPriority,
+    TicketCategory,
+    ComplexityLevel,
+    TicketComment,
+    TicketCollaboration,
+    CommentType,
+)
+from shared.models.team import TeamMember, TeamLevel
+from shared.models.sla import SLATracker, SLAStatus
+from shared.models.filter import SavedTicketFilter
+from shared.models.work_session import WorkSession, SessionType, EngineerWorkStatus
 
 # Logging
 from loguru import logger
@@ -139,10 +162,135 @@ try:
     logger.info(f"✅ Connected to Redis at {settings.REDIS_HOST}:{settings.REDIS_PORT}")
 except Exception as e:
     logger.warning(f"⚠️ Redis connection failed: {e}")
-    redis_client = None
+redis_client = None
 
 def get_redis():
     return redis_client
+
+
+def _enum_value(value):
+    """Return enum's value when available."""
+    return value.value if hasattr(value, "value") else value
+
+
+def build_work_summary(db: Session, ticket_id: int) -> Optional[Dict[str, Any]]:
+    """Aggregate work-session details for a ticket."""
+    ticket = db.query(TicketHistory).filter(TicketHistory.id == ticket_id).first()
+
+    if not ticket:
+        return None
+
+    sessions = (
+        db.query(WorkSession)
+        .filter(WorkSession.ticket_id == ticket_id)
+        .order_by(WorkSession.started_at.asc())
+        .all()
+    )
+
+    now = datetime.now(timezone.utc)
+    session_payloads: List[Dict[str, Any]] = []
+    active_session_payload: Optional[Dict[str, Any]] = None
+
+    for session in sessions:
+        duration = session.duration_minutes or 0
+        if session.is_active and session.started_at:
+            duration = int((now - session.started_at).total_seconds() / 60)
+
+        payload = {
+            "id": session.id,
+            "type": _enum_value(session.session_type),
+            "team_member_id": session.team_member_id,
+            "started_at": session.started_at.isoformat() if session.started_at else None,
+            "ended_at": session.ended_at.isoformat() if session.ended_at else None,
+            "duration_minutes": duration,
+            "is_active": session.is_active,
+            "notes": session.notes,
+            "paused_reason": session.paused_reason,
+        }
+        session_payloads.append(payload)
+
+        if session.is_active:
+            active_session_payload = payload
+
+    return {
+        "ticket_id": ticket.id,
+        "redmine_ticket_id": ticket.redmine_ticket_id,
+        "work_started_at": ticket.work_started_at.isoformat() if getattr(ticket, "work_started_at", None) else None,
+        "total_work_minutes": ticket.total_work_minutes or 0,
+        "total_waiting_minutes": ticket.total_waiting_minutes or 0,
+        "total_idle_minutes": getattr(ticket, "total_idle_minutes", 0) or 0,
+        "work_efficiency_percent": ticket.work_efficiency_percent,
+        "work_sessions": session_payloads,
+        "active_session": active_session_payload,
+    }
+
+
+def hydrate_ticket_issues(db: Session, tickets: List[TicketHistory]) -> Dict[int, List[Dict[str, Any]]]:
+    """
+    Fetch attachments (and requester names when missing) from Redmine for each ticket.
+    Returns mapping of redmine_ticket_id -> attachments list.
+    """
+    if not tickets:
+        return {}
+
+    redmine_service = RedmineService()
+    attachments_by_ticket: Dict[int, List[Dict[str, Any]]] = {}
+    updated = False
+
+    for ticket in tickets:
+        issue = redmine_service.get_issue(ticket.redmine_ticket_id)
+        if not issue:
+            attachments_by_ticket[ticket.redmine_ticket_id] = []
+            continue
+
+        attachments_by_ticket[ticket.redmine_ticket_id] = issue.get("attachments", [])
+
+        if not ticket.requester_name:
+            author = issue.get("author") or {}
+            author_name = author.get("name")
+            if author_name:
+                ticket.requester_name = author_name
+                updated = True
+
+    if updated:
+        try:
+            db.flush()
+            db.commit()
+        except Exception as commit_error:
+            db.rollback()
+            logger.warning(f"⚠️ Failed to persist requester names: {commit_error}")
+
+    return attachments_by_ticket
+
+
+class TicketWebSocketManager:
+    """Manage ticket-specific websocket connections."""
+
+    def __init__(self):
+        self.connections: Dict[str, List[WebSocket]] = {}
+
+    async def connect(self, websocket: WebSocket, ticket_id: str):
+        await websocket.accept()
+        self.connections.setdefault(ticket_id, []).append(websocket)
+
+    def disconnect(self, websocket: WebSocket, ticket_id: str):
+        if ticket_id in self.connections:
+            self.connections[ticket_id] = [
+                ws for ws in self.connections[ticket_id] if ws != websocket
+            ]
+            if not self.connections[ticket_id]:
+                self.connections.pop(ticket_id, None)
+
+    async def broadcast(self, ticket_id: str, message: Dict[str, Any]):
+        connections = self.connections.get(ticket_id, [])
+        for ws in list(connections):
+            try:
+                await ws.send_json(message)
+            except Exception:
+                self.disconnect(ws, ticket_id)
+
+
+ws_manager = TicketWebSocketManager()
 
 # ============================================================================
 # MODELS
@@ -165,221 +313,6 @@ class User(Base):
     role = Column(Enum(UserRole, name='user_role'), default=UserRole.VIEWER)
     active = Column(Boolean, default=True)
 
-# --- Team Enums ---
-class TeamLevel(str, enum.Enum):
-    L1 = "L1"
-    L2 = "L2"
-    L3 = "L3"
-
-# --- Team Member Model ---
-class TeamMember(Base):
-    __tablename__ = "team_members"
-    id = Column(Integer, primary_key=True, index=True)
-    redmine_user_id = Column(Integer, unique=True, nullable=False)
-    name = Column(String(200), nullable=False)
-    email = Column(String(200), unique=True, nullable=False)
-    team_level = Column(Enum(TeamLevel, name='team_level'), nullable=False)
-    max_tickets = Column(Integer, default=8)
-    active = Column(Boolean, default=True)
-
-# --- Ticket Enums ---
-class TicketStatus(str, enum.Enum):
-    NEW = "new"
-    ASSIGNED = "assigned"
-    IN_PROGRESS = "in_progress"
-    PENDING = "pending"
-    RESOLVED = "resolved"
-    CLOSED = "closed"
-    REOPENED = "reopened"
-
-class TicketPriority(str, enum.Enum):
-    P1_CRITICAL = "P1(Critical)"
-    P2_HIGH = "P2(High)"
-    P3_MEDIUM = "P3(Medium)"
-    P4_LOW = "P4(Low)"
-    P5_TRIVIAL = "P5(Trivial)"
-
-class TicketCategory(str, enum.Enum):
-    KUBERNETES = "kubernetes"
-    DATABASE = "database"
-    NETWORK = "network"
-    CICD = "cicd"
-    MESSAGING = "messaging"
-    STORAGE = "storage"
-    APPLICATION = "application"
-    SECURITY = "security"
-    OTHER = "other"
-
-class ComplexityLevel(str, enum.Enum):
-    SIMPLE = "simple"
-    MODERATE = "moderate"
-    COMPLEX = "complex"
-    CRITICAL = "critical"
-
-class CommentType(str, enum.Enum):
-    PUBLIC = "public"
-    INTERNAL = "internal"
-
-# --- Ticket Model ---
-class TicketHistory(Base):
-    __tablename__ = "ticket_history"
-
-    id = Column(Integer, primary_key=True, index=True)
-    redmine_ticket_id = Column(Integer, unique=True, nullable=False, index=True)
-    subject = Column(String(500), nullable=False)
-    description = Column(Text)
-    requester_name = Column(String(255))
-
-    # Assignment
-    assigned_to_id = Column(Integer, ForeignKey("team_members.id"), index=True)
-    team_level = Column(String(10), nullable=False, index=True)
-
-    # Classification
-    priority = Column(Enum(TicketPriority, name='ticket_priority'), nullable=False, index=True)
-    original_priority = Column(Enum(TicketPriority, name='ticket_priority'))
-    priority_adjusted = Column(Boolean, default=False)
-    status = Column(Enum(TicketStatus, name='ticket_status'), default=TicketStatus.NEW, index=True)
-    environment = Column(String(50), index=True)
-    category = Column(Enum(TicketCategory, name='ticket_category'), index=True)
-    complexity = Column(Enum(ComplexityLevel, name='complexity_level'))
-
-    # ML Predictions
-    estimated_resolution_hours = Column(Float)
-    predicted_escalation_probability = Column(Float)
-    ml_confidence_score = Column(Float)
-
-    # SLA Tracking
-    sla_deadline = Column(DateTime(timezone=True))
-    sla_breached = Column(Boolean, default=False, index=True)
-    sla_breach_minutes = Column(Integer)
-
-    # Timestamps
-    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
-    assigned_at = Column(DateTime(timezone=True))
-    first_response_at = Column(DateTime(timezone=True))
-    resolved_at = Column(DateTime(timezone=True))
-    closed_at = Column(DateTime(timezone=True))
-    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
-
-    # Work tracking
-    total_work_minutes = Column(Integer, default=0)
-    total_waiting_minutes = Column(Integer, default=0)
-    work_efficiency_percent = Column(Float)
-
-    # Escalation
-    escalation_count = Column(Integer, default=0)
-    escalated = Column(Boolean, default=False)
-
-    # AI Analysis
-    ai_analysis = Column(Text)
-    ai_analysis_time_seconds = Column(Float)
-
-    # Collaboration
-    is_collaborative = Column(Boolean, default=False)
-    collaborator_count = Column(Integer, default=0)
-
-    # Metadata
-    redmine_url = Column(String(500))
-    project_jira_id = Column(String(100), index=True)
-    resolution_notes = Column(Text)
-
-    # Relationships
-    assigned_to = relationship("TeamMember", foreign_keys=[assigned_to_id])
-    comments = relationship("TicketComment", back_populates="ticket", cascade="all, delete-orphan")
-    collaborations = relationship("TicketCollaboration", back_populates="ticket")
-
-# --- Comment Model ---
-class TicketComment(Base):
-    __tablename__ = "ticket_comments"
-
-    id = Column(Integer, primary_key=True, index=True)
-    ticket_id = Column(Integer, ForeignKey("ticket_history.id", ondelete="CASCADE"), nullable=False, index=True)
-    author_id = Column(Integer, ForeignKey("team_members.id", ondelete="SET NULL"), index=True)
-    content = Column(Text, nullable=False)
-    comment_type = Column(Enum(CommentType, name='comment_type'), default=CommentType.PUBLIC)
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
-    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
-    is_edited = Column(Boolean, default=False)
-
-    # Relationships
-    ticket = relationship("TicketHistory", back_populates="comments")
-    author = relationship("TeamMember", foreign_keys=[author_id])
-
-# --- Collaboration Model ---
-class TicketCollaboration(Base):
-    __tablename__ = "ticket_collaborations"
-
-    id = Column(Integer, primary_key=True, index=True)
-    ticket_id = Column(Integer, ForeignKey("ticket_history.id", ondelete="CASCADE"), index=True)
-    team_member_id = Column(Integer, ForeignKey("team_members.id", ondelete="CASCADE"))
-    role = Column(String(50))
-    joined_at = Column(DateTime(timezone=True), server_default=func.now())
-    left_at = Column(DateTime(timezone=True))
-    is_active = Column(Boolean, default=True)
-    comments_count = Column(Integer, default=0)
-    time_spent_hours = Column(Float, default=0.0)
-    notes = Column(Text)
-
-    # Relationships
-    ticket = relationship("TicketHistory", back_populates="collaborations")
-    team_member = relationship("TeamMember")
-
-# --- Work Session Models ---
-class SessionType(str, enum.Enum):
-    """Types of work sessions"""
-    ACTIVE_WORK = "active_work"
-    WAITING_CUSTOMER = "waiting_customer"
-    WAITING_APPROVAL = "waiting_approval"
-    WAITING_DEPLOYMENT = "waiting_deployment"
-    WAITING_EXTERNAL = "waiting_external"
-    IDLE = "idle"
-
-class WorkSession(Base):
-    """Track individual work sessions for tickets"""
-    __tablename__ = "work_sessions"
-
-    id = Column(Integer, primary_key=True, index=True)
-    ticket_id = Column(Integer, ForeignKey("ticket_history.id"), nullable=False, index=True)
-    team_member_id = Column(Integer, ForeignKey("team_members.id"), nullable=False, index=True)
-
-    session_type = Column(String(50), nullable=False, default="active_work", index=True)
-
-    started_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), index=True)
-    ended_at = Column(DateTime(timezone=True), index=True)
-    duration_minutes = Column(Integer)
-
-    is_active = Column(Boolean, default=True, index=True)
-    notes = Column(Text)
-    paused_reason = Column(String(200))
-    session_number = Column(Integer, default=1)
-
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
-
-class EngineerWorkStatus(Base):
-    """Track engineer's current work status and capacity"""
-    __tablename__ = "engineer_work_status"
-
-    id = Column(Integer, primary_key=True, index=True)
-    team_member_id = Column(Integer, ForeignKey("team_members.id"), nullable=False, unique=True, index=True)
-
-    active_work_sessions_count = Column(Integer, default=0)
-    assigned_tickets_count = Column(Integer, default=0)
-
-    is_idle = Column(Boolean, default=False, index=True)
-    idle_since = Column(DateTime(timezone=True))
-    total_idle_minutes_today = Column(Integer, default=0)
-
-    can_accept_work = Column(Boolean, default=True)
-    max_concurrent_sessions = Column(Integer, default=2)
-
-    work_started_today_at = Column(DateTime(timezone=True))
-    total_work_minutes_today = Column(Integer, default=0)
-    total_waiting_minutes_today = Column(Integer, default=0)
-    tickets_completed_today = Column(Integer, default=0)
-
-    last_activity_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
-    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
-
 # ============================================================================
 # SECURITY
 # ============================================================================
@@ -401,17 +334,50 @@ def decode_token(token: str) -> Dict[str, Any]:
             detail="Could not validate credentials"
         )
 
-async def get_current_user(token: str = Depends(lambda: None), db: Session = Depends(get_db)) -> User:
-    """Get current user from token"""
-    if not token:
-        raise HTTPException(status_code=401, detail="Not authenticated")
+async def get_current_user(
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db)
+) -> User:
+    """Get current user from Authorization header"""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Not authenticated", headers={"WWW-Authenticate": "Bearer"})
 
+    token = authorization.split(" ", 1)[1].strip()
     payload = decode_token(token)
-    username = payload.get("sub")
+    user_id = payload.get("sub")
 
-    user = db.query(User).filter(User.username == username).first()
+    user = db.query(User).filter(User.id == int(user_id)).first() if user_id is not None else None
     if not user or not user.active:
         raise HTTPException(status_code=401, detail="User not found")
+
+    return user
+
+
+async def get_current_user_optional(
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db)
+) -> Optional[User]:
+    """
+    Best-effort current user lookup.
+    Returns None instead of raising if no/invalid token.
+    """
+    if not authorization or not authorization.startswith("Bearer "):
+        return None
+
+    token = authorization.split(" ", 1)[1].strip()
+
+    try:
+        payload = decode_token(token)
+    except HTTPException:
+        return None
+
+    user_id = payload.get("sub")
+    if user_id is None:
+        return None
+
+    user = db.query(User).filter(User.id == int(user_id)).first()
+    if not user or not user.active:
+        return None
 
     return user
 
@@ -454,79 +420,267 @@ class RedmineService:
             logger.error(f"❌ Failed to update Redmine issue: {e}")
             return False
 
-class SimpleLLMService:
-    """Simplified LLM analysis service"""
+    def get_issue(self, issue_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch issue details (including attachments) from Redmine."""
+        try:
+            url = f"{self.base_url}/issues/{issue_id}.json?include=attachments,custom_fields"
+            response = requests.get(url, headers=self.headers, timeout=10)
+            response.raise_for_status()
+            data = response.json()
+            return data.get("issue")
+        except Exception as e:
+            logger.error(f"❌ Failed to fetch Redmine issue {issue_id}: {e}")
+            return None
+
+class EnhancedLLMService:
+    """Enhanced 3-stage LLM analysis service with caching"""
 
     def __init__(self):
         self.enabled = settings.LLM_ENABLED
         self.base_url = settings.LLM_BASE_URL
         self.model = settings.LLM_MODEL
         self.redis = get_redis()
+        self.cache_ttl = 604800  # 7 days
 
     def analyze_ticket(self, ticket: Dict) -> Dict:
-        """Analyze ticket with LLM (with caching)"""
+        """
+        Multi-stage ticket analysis with Redis caching
+
+        Returns:
+            {
+                "classification": {...},
+                "action_plan": str,
+                "initial_response": str,
+                "estimated_effort": float,
+                "complexity": str,
+                "cached": bool
+            }
+        """
         if not self.enabled:
             return self._fallback_analysis(ticket)
 
         # Check cache
-        cache_key = self._generate_cache_key(ticket)
+        cache_key = self._generate_cache_key(ticket, "full")
         if self.redis:
             cached = self.redis.get(cache_key)
             if cached:
-                return json.loads(cached)
+                logger.info(f"🚀 Using cached LLM analysis for ticket #{ticket.get('id')}")
+                result = json.loads(cached)
+                result["cached"] = True
+                return result
 
-        # Call LLM
+        # Cache miss - perform full 3-stage analysis
         try:
-            analysis = self._call_llm(ticket)
+            logger.info(f"🤖 Performing fresh 3-stage LLM analysis for ticket #{ticket.get('id')}")
 
-            # Cache result
+            # Stage 1: Classification
+            classification = self._classify_ticket(ticket)
+
+            # Stage 2: Generate action plan
+            action_plan = self._generate_action_plan(ticket, classification)
+
+            # Stage 3: Create customer-facing response
+            initial_response = self._generate_initial_response(ticket, classification, action_plan)
+
+            result = {
+                "classification": classification,
+                "action_plan": action_plan,
+                "initial_response": initial_response,
+                "estimated_effort": classification.get("estimated_hours", 4),
+                "complexity": classification.get("complexity", "moderate"),
+                "cached": False
+            }
+
+            # Cache the complete result
             if self.redis:
-                self.redis.setex(cache_key, 604800, json.dumps(analysis))
+                self.redis.setex(cache_key, self.cache_ttl, json.dumps(result))
 
-            return analysis
+            logger.info(f"✅ 3-stage LLM analysis completed for ticket #{ticket.get('id')}")
+            return result
 
         except Exception as e:
             logger.error(f"❌ LLM analysis failed: {e}")
             return self._fallback_analysis(ticket)
 
-    def _generate_cache_key(self, ticket: Dict) -> str:
-        """Generate cache key"""
-        content = f"{ticket.get('subject', '')}|{ticket.get('description', '')}"
-        return f"llm:cache:{hashlib.sha256(content.encode()).hexdigest()}"
+    def _generate_cache_key(self, ticket: Dict, stage: str = "full") -> str:
+        """Generate cache key from ticket content"""
+        content = f"{ticket.get('subject', '')}|{ticket.get('description', '')}|{ticket.get('priority', '')}"
+        content_hash = hashlib.sha256(content.encode()).hexdigest()
+        return f"llm:cache:{stage}:{content_hash}"
 
-    def _call_llm(self, ticket: Dict) -> Dict:
-        """Call LLM API"""
-        prompt = f"""Analyze this support ticket and provide:
-1. Category (kubernetes/database/network/cicd/messaging/storage/application/security/other)
-2. Complexity (simple/moderate/complex/critical)
-3. Estimated resolution time in hours
-4. Brief action plan
+    def _classify_ticket(self, ticket: Dict) -> Dict:
+        """Stage 1: Classify ticket (category, complexity, skills)"""
+        prompt = f"""Analyze this DevOps support ticket and classify it.
 
 Ticket: {ticket.get('subject', '')}
-Description: {ticket.get('description', '')}"""
+Description: {ticket.get('description', '')}
+Priority: {ticket.get('priority', 'P3')}
+Environment: {ticket.get('environment', 'unknown')}
 
-        response = requests.post(
-            f"{self.base_url}/api/generate",
-            json={"model": self.model, "prompt": prompt},
-            timeout=30
-        )
+Provide a JSON response with:
+{{
+    "category": "one of: kubernetes, database, network, cicd, messaging, storage, application, security, other",
+    "complexity": "one of: simple, moderate, complex, critical",
+    "estimated_hours": number,
+    "required_skills": ["skill1", "skill2"],
+    "confidence": 0.0-1.0
+}}
 
-        # Parse response (simplified)
+Respond ONLY with valid JSON."""
+
+        try:
+            response = self._call_llm(prompt, temperature=0.3)
+            return json.loads(response)
+        except:
+            return self._rule_based_classification(ticket)
+
+    def _generate_action_plan(self, ticket: Dict, classification: Dict) -> str:
+        """Stage 2: Generate detailed action plan for engineer"""
+        category = classification.get('category', 'other')
+        complexity = classification.get('complexity', 'moderate')
+
+        prompt = f"""You are a senior DevOps engineer. Create a detailed action plan for this ticket.
+
+Ticket: #{ticket.get('id')}
+Subject: {ticket.get('subject')}
+Category: {category}
+Complexity: {complexity}
+Environment: {ticket.get('environment', 'unknown')}
+
+Generate a professional action plan with:
+
+## 🎯 Immediate Actions (0-15 minutes)
+- First 3-5 immediate diagnostic steps
+
+## 🔍 Investigation Steps
+- Detailed troubleshooting steps with actual commands
+- Expected outputs and what to look for
+- Common gotchas
+
+## 📊 Data Collection
+- What logs/metrics to gather
+- Diagnostic commands to run
+
+## 🛠️ Resolution Approach
+- Step-by-step resolution plan
+- Alternative approaches if needed
+
+## ⏱️ Time Estimate
+- Estimated time with breakdown
+
+Use category-appropriate commands (e.g. kubectl/helm for Kubernetes, gitlab/jenkins for CI/CD, psql/mysql for databases).
+Format in clear markdown."""
+
+        return self._call_llm(prompt, temperature=0.7)
+
+    def _generate_initial_response(self, ticket: Dict, classification: Dict, action_plan: str) -> str:
+        """Stage 3: Generate customer-facing initial response"""
+        prompt = f"""Generate a professional customer-facing initial response for this DevOps ticket.
+
+Ticket: #{ticket.get('id')}
+Subject: {ticket.get('subject')}
+Category: {classification.get('category')}
+Priority: {ticket.get('priority', 'P3')}
+Requester: {ticket.get('requester_name', 'Valued Customer')}
+
+Create a professional support response with:
+
+1. Begin with 'Dear [REQUESTER_NAME],'
+2. Concise acknowledgment of the request
+3. Initial assessment using information from the ticket
+4. Any additional information needed (if relevant):
+   - Business Impact
+   - Error Details
+   - Timeline Expectations
+5. Next steps or timeline
+6. Professional closing with your signature
+
+Tone: Professional, empathetic, confident (like Red Hat or AWS support).
+Format in clear paragraphs."""
+
+        return self._call_llm(prompt, temperature=0.7)
+
+    def _call_llm(self, prompt: str, temperature: float = 0.5) -> str:
+        """Call LLM API"""
+        try:
+            response = requests.post(
+                f"{self.base_url}/api/generate",
+                json={
+                    "model": self.model,
+                    "prompt": prompt,
+                    "temperature": temperature,
+                    "stream": False
+                },
+                timeout=60
+            )
+            response.raise_for_status()
+
+            # Parse Ollama response
+            data = response.json()
+            return data.get("response", "")
+
+        except Exception as e:
+            logger.error(f"❌ LLM API call failed: {e}")
+            raise
+
+    def _rule_based_classification(self, ticket: Dict) -> Dict:
+        """Fallback rule-based classification"""
+        subject_lower = ticket.get('subject', '').lower()
+        description_lower = ticket.get('description', '').lower()
+        combined = subject_lower + " " + description_lower
+
+        # Simple keyword-based classification
+        if any(kw in combined for kw in ['k8s', 'kubernetes', 'pod', 'deployment', 'helm']):
+            category = 'kubernetes'
+        elif any(kw in combined for kw in ['database', 'postgres', 'mysql', 'sql', 'db']):
+            category = 'database'
+        elif any(kw in combined for kw in ['gitlab', 'jenkins', 'ci/cd', 'pipeline', 'build']):
+            category = 'cicd'
+        elif any(kw in combined for kw in ['network', 'firewall', 'dns', 'connection']):
+            category = 'network'
+        else:
+            category = 'other'
+
+        # Simple complexity estimation
+        priority = ticket.get('priority', 'P3')
+        if priority in ['P1', 'P2']:
+            complexity = 'complex'
+            estimated_hours = 6
+        else:
+            complexity = 'moderate'
+            estimated_hours = 4
+
         return {
-            "category": "other",
-            "complexity": "moderate",
-            "estimated_hours": 4.0,
-            "action_plan": "Analyze and resolve the issue"
+            "category": category,
+            "complexity": complexity,
+            "estimated_hours": estimated_hours,
+            "required_skills": [category],
+            "confidence": 0.5,
+            "prediction_method": "rule_based"
         }
 
     def _fallback_analysis(self, ticket: Dict) -> Dict:
-        """Fallback rule-based analysis"""
+        """Fallback when LLM is disabled or fails"""
+        classification = self._rule_based_classification(ticket)
+
         return {
-            "category": "other",
-            "complexity": "moderate",
-            "estimated_hours": 4.0,
-            "action_plan": "Review ticket and provide resolution"
+            "classification": classification,
+            "action_plan": "1. Review ticket details\n2. Investigate the issue\n3. Provide resolution",
+            "initial_response": f"Dear Customer,\n\nWe have received your support ticket and are investigating the issue. We will update you shortly.\n\nBest regards,\nSupport Team",
+            "estimated_effort": classification["estimated_hours"],
+            "complexity": classification["complexity"],
+            "cached": False
         }
+
+
+# ============================================================================
+# Pydantic Schemas
+# ============================================================================
+
+class WorkPauseRequest(BaseModel):
+    """Pause work request payload"""
+    reason: str = Field(..., description="waiting_customer, waiting_approval, waiting_deployment, waiting_external")
+    notes: Optional[str] = Field(None, max_length=500)
 
 # ============================================================================
 # FASTAPI APPLICATION
@@ -563,98 +717,533 @@ async def health_check():
 
 @app.get("/api/v1/tickets", tags=["Tickets"])
 async def get_tickets(
-    user: User = Depends(get_current_user),
-    request: Request = None,
+    request: Request,
     status: Optional[str] = None,
     priority: Optional[str] = None,
-    assigned_to_id: Optional[int] = None,
     team_level: Optional[str] = None,
-    limit: int = Query(50, le=200),
+    sla_status: Optional[str] = None,
+    assigned_to_id: Optional[int] = None,
+    created_from: Optional[str] = None,
+    created_to: Optional[str] = None,
+    ticket_number: Optional[str] = None,
+    filter_id: Optional[int] = None,
+    limit: int = Query(100, le=200),
     offset: int = 0,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """Get tickets with filters - Requires: Any authenticated user"""
-    log_request(logger, request, user.id, "GET /api/v1/tickets")
+    """
+    List tickets with advanced filtering - mirrors monolithic response structure.
+    """
+    log_request(logger, request, current_user.id, "GET /api/v1/tickets")
     try:
-        query = db.query(TicketHistory)
+        query_params = request.query_params
 
-        if status:
-            query = query.filter(TicketHistory.status == TicketStatus(status))
-        if priority:
-            query = query.filter(TicketHistory.priority == TicketPriority(priority))
-        if assigned_to_id:
-            query = query.filter(TicketHistory.assigned_to_id == assigned_to_id)
-        if team_level:
-            query = query.filter(TicketHistory.team_level == team_level)
+        def normalize_priority(value: Optional[str]) -> Optional[TicketPriority]:
+            if not value:
+                return None
+            normalized = value.strip()
+            alias = {
+                "P1": "P1(Critical)",
+                "P1CRITICAL": "P1(Critical)",
+                "P2": "P2(High)",
+                "P2HIGH": "P2(High)",
+                "P3": "P3(Medium)",
+                "P4": "P4(Low)",
+                "P5": "P5(Trivial)",
+            }
+            lookup_key = normalized.upper().replace(" ", "")
+            resolved = alias.get(lookup_key, normalized)
+            try:
+                return TicketPriority(resolved)
+            except ValueError:
+                logger.debug(f"Unknown priority filter '{value}' ignored")
+                return None
 
-        total = query.count()
-        tickets = query.order_by(desc(TicketHistory.created_at)).limit(limit).offset(offset).all()
+        def parse_datetime(raw: Optional[str]) -> Optional[datetime]:
+            if not raw:
+                return None
+            try:
+                if raw.endswith("Z"):
+                    raw = raw.replace("Z", "+00:00")
+                return datetime.fromisoformat(raw)
+            except ValueError:
+                logger.debug(f"Invalid datetime '{raw}' ignored")
+                return None
 
-        return {
-            "success": True,
-            "total": total,
-            "count": len(tickets),
-            "tickets": [
-                {
-                    "id": t.id,
-                    "redmine_ticket_id": t.redmine_ticket_id,
-                    "subject": t.subject,
-                    "status": t.status.value,
-                    "priority": t.priority.value,
-                    "category": t.category.value if t.category else None,
-                    "assigned_to_id": t.assigned_to_id,
-                    "team_level": t.team_level,
-                    "sla_breached": t.sla_breached,
-                    "created_at": t.created_at.isoformat() if t.created_at else None,
-                    "updated_at": t.updated_at.isoformat() if t.updated_at else None
-                }
-                for t in tickets
-            ]
+        def extend_filter(bucket: Dict[str, List[Any]], key: str, values: List[Any]) -> None:
+            existing = bucket.setdefault(key, [])
+            for value in values:
+                if value is None:
+                    continue
+                if value not in existing:
+                    existing.append(value)
+
+        filters_payload: Dict[str, Any] = {
+            "statuses": [],
+            "priorities": [],
+            "team_levels": [],
+            "sla_statuses": [],
+            "assigned_to_ids": [],
+            "categories": [],
+            "created_from": None,
+            "created_to": None,
+            "ticket_number": None,
         }
 
+        extend_filter(filters_payload, "statuses", [status] if status else [])
+        extend_filter(filters_payload, "priorities", [priority] if priority else [])
+        extend_filter(filters_payload, "team_levels", [team_level] if team_level else [])
+        extend_filter(filters_payload, "sla_statuses", [sla_status] if sla_status else [])
+        if assigned_to_id is not None:
+            extend_filter(filters_payload, "assigned_to_ids", [assigned_to_id])
+        if created_from:
+            filters_payload["created_from"] = created_from
+        if created_to:
+            filters_payload["created_to"] = created_to
+        if ticket_number:
+            filters_payload["ticket_number"] = ticket_number
+
+        extend_filter(filters_payload, "statuses", query_params.getlist("status"))
+        extend_filter(filters_payload, "priorities", query_params.getlist("priority"))
+        extend_filter(filters_payload, "team_levels", query_params.getlist("team_level"))
+        extend_filter(filters_payload, "sla_statuses", query_params.getlist("sla_status"))
+        extend_filter(
+            filters_payload,
+            "assigned_to_ids",
+            [int(v) for v in query_params.getlist("assigned_to_id") if v.isdigit()],
+        )
+        extend_filter(filters_payload, "categories", query_params.getlist("category"))
+        extend_filter(filters_payload, "categories", query_params.getlist("categories"))
+
+        saved_filters_applied = None
+        requested_filter_id = filter_id or (
+            int(query_params.get("filter_id")) if query_params.get("filter_id") else None
+        )
+        if requested_filter_id:
+            saved_filter = (
+                db.query(SavedTicketFilter)
+                .filter(SavedTicketFilter.id == requested_filter_id)
+                .first()
+            )
+            if not saved_filter:
+                raise HTTPException(status_code=404, detail="Saved filter not found")
+            saved_filters_applied = {
+                "id": saved_filter.id,
+                "name": saved_filter.name,
+                "description": saved_filter.description,
+            }
+            payload = saved_filter.filters or {}
+            extend_filter(filters_payload, "statuses", payload.get("statuses", []))
+            extend_filter(filters_payload, "priorities", payload.get("priorities", []))
+            extend_filter(filters_payload, "team_levels", payload.get("team_levels", []))
+            extend_filter(filters_payload, "sla_statuses", payload.get("sla_statuses", []))
+            extend_filter(filters_payload, "categories", payload.get("categories", []))
+            extend_filter(filters_payload, "assigned_to_ids", payload.get("assigned_to_ids", []))
+            if payload.get("created_from"):
+                filters_payload["created_from"] = payload.get("created_from")
+            if payload.get("created_to"):
+                filters_payload["created_to"] = payload.get("created_to")
+            if payload.get("ticket_number"):
+                filters_payload["ticket_number"] = payload.get("ticket_number")
+
+        status_filters: List[TicketStatus] = []
+        for status_val in filters_payload["statuses"]:
+            try:
+                status_filters.append(TicketStatus(status_val))
+            except ValueError:
+                logger.debug(f"Ignoring unknown status '{status_val}'")
+
+        priority_filters: List[TicketPriority] = []
+        for priority_val in filters_payload["priorities"]:
+            normalized = normalize_priority(priority_val)
+            if normalized:
+                priority_filters.append(normalized)
+
+        team_level_filters: List[str] = []
+        for level in filters_payload["team_levels"]:
+            if not level:
+                continue
+            normalized = str(level).upper()
+            if normalized in {"L1", "L2", "L3"}:
+                team_level_filters.append(normalized)
+
+        category_filters: List[TicketCategory] = []
+        for category_value in filters_payload["categories"]:
+            if not category_value:
+                continue
+            normalized_category = category_value.lower()
+            try:
+                category_filters.append(TicketCategory(normalized_category))
+            except ValueError:
+                logger.debug(f"Ignoring unknown category '{category_value}'")
+
+        assigned_to_filters: List[int] = []
+        for raw_id in filters_payload["assigned_to_ids"]:
+            try:
+                assigned_to_filters.append(int(raw_id))
+            except (TypeError, ValueError):
+                logger.debug(f"Invalid assignee '{raw_id}' ignored")
+
+        created_from_dt = parse_datetime(filters_payload.get("created_from"))
+        created_to_dt = parse_datetime(filters_payload.get("created_to"))
+        sla_filters = [value.lower() for value in filters_payload["sla_statuses"] if value]
+
+        filters: List[Any] = []
+        need_sla_join = False
+
+        if status_filters:
+            filters.append(TicketHistory.status.in_(status_filters))
+        if priority_filters:
+            filters.append(TicketHistory.priority.in_(priority_filters))
+        if team_level_filters:
+            filters.append(TicketHistory.team_level.in_(team_level_filters))
+        if category_filters:
+            filters.append(TicketHistory.category.in_(category_filters))
+        if assigned_to_filters:
+            filters.append(TicketHistory.assigned_to_id.in_(assigned_to_filters))
+        if created_from_dt:
+            filters.append(TicketHistory.created_at >= created_from_dt)
+        if created_to_dt:
+            filters.append(TicketHistory.created_at <= created_to_dt)
+
+        ticket_number_value = filters_payload.get("ticket_number")
+        if ticket_number_value:
+            try:
+                ticket_num = int(str(ticket_number_value).strip())
+                filters.append(TicketHistory.redmine_ticket_id == ticket_num)
+            except (TypeError, ValueError):
+                logger.debug(f"Ignoring invalid ticket number '{ticket_number_value}'")
+
+        if sla_filters:
+            sla_conditions = []
+            sla_map = {
+                "within_sla": SLAStatus.WITHIN_SLA,
+                "at_risk": SLAStatus.AT_RISK,
+                "critical": SLAStatus.CRITICAL,
+                "breached": None,
+                "paused": None,
+                "met": None,
+            }
+            for sla_val in sla_filters:
+                if sla_val == "breached":
+                    sla_conditions.append(TicketHistory.sla_breached == True)  # noqa: E712
+                elif sla_val == "paused":
+                    need_sla_join = True
+                    sla_conditions.append(SLATracker.paused == True)  # noqa: E712
+                elif sla_val == "met":
+                    need_sla_join = True
+                    sla_conditions.append(
+                        and_(
+                            SLATracker.status == SLAStatus.WITHIN_SLA,
+                            TicketHistory.status.in_([TicketStatus.RESOLVED, TicketStatus.CLOSED]),
+                        )
+                    )
+                elif sla_val in sla_map and sla_map[sla_val]:
+                    need_sla_join = True
+                    sla_conditions.append(SLATracker.status == sla_map[sla_val])
+
+            if sla_conditions:
+                filters.append(or_(*sla_conditions))
+
+        base_query = db.query(TicketHistory)
+        if need_sla_join:
+            base_query = base_query.join(
+                SLATracker, SLATracker.ticket_id == TicketHistory.id, isouter=True
+            )
+
+        if current_user.role == UserRole.VIEWER:
+            team_member = (
+                db.query(TeamMember).filter(TeamMember.user_id == current_user.id).first()
+            )
+            if team_member:
+                viewer_filter = or_(
+                    TicketHistory.assigned_to_id == team_member.id,
+                    TicketHistory.id.in_(
+                        db.query(TicketCollaboration.ticket_id)
+                            .filter(TicketCollaboration.team_member_id == team_member.id)
+                            .filter(TicketCollaboration.is_active == True)  # noqa: E712
+                    ),
+                )
+                filters.append(viewer_filter)
+            else:
+                filters.append(TicketHistory.id == -1)
+
+        filtered_query = base_query.filter(*filters)
+        total = filtered_query.distinct(TicketHistory.id).count()
+
+        tickets = (
+            filtered_query.order_by(TicketHistory.created_at.desc())
+            .offset(offset)
+            .limit(limit)
+            .all()
+        )
+
+        attachments_by_ticket = hydrate_ticket_issues(db, tickets)
+
+        ticket_ids = [ticket.id for ticket in tickets]
+        sla_trackers = (
+            db.query(SLATracker).filter(SLATracker.ticket_id.in_(ticket_ids)).all()
+            if ticket_ids
+            else []
+        )
+        sla_by_ticket = {tracker.ticket_id: tracker for tracker in sla_trackers}
+
+        active_session_by_ticket: Dict[int, WorkSession] = {}
+        if ticket_ids:
+            active_sessions = db.query(WorkSession).filter(
+                WorkSession.ticket_id.in_(ticket_ids),
+                WorkSession.is_active == True,  # noqa: E712
+            ).all()
+            for session in active_sessions:
+                existing = active_session_by_ticket.get(session.ticket_id)
+                if not existing:
+                    active_session_by_ticket[session.ticket_id] = session
+                    continue
+
+                existing_priority = 0 if existing.session_type == SessionType.ACTIVE_WORK else 1
+                new_priority = 0 if session.session_type == SessionType.ACTIVE_WORK else 1
+                if new_priority < existing_priority:
+                    active_session_by_ticket[session.ticket_id] = session
+
+        work_summaries_by_ticket: Dict[int, Dict[str, Any]] = {}
+        for ticket_id in ticket_ids:
+            summary = build_work_summary(db, ticket_id)
+            if summary:
+                work_summaries_by_ticket[ticket_id] = summary
+
+        status_breakdown = {
+            _enum_value(status): count
+            for status, count in (
+                filtered_query.with_entities(TicketHistory.status, func.count(TicketHistory.id))
+                .group_by(TicketHistory.status)
+                .all()
+            )
+        }
+
+        priority_breakdown = {
+            _enum_value(priority): count
+            for priority, count in (
+                filtered_query.with_entities(
+                    TicketHistory.priority, func.count(TicketHistory.id)
+                )
+                .group_by(TicketHistory.priority)
+                .all()
+            )
+        }
+
+        applied_filter_summary = {
+            "statuses": [_enum_value(status) for status in status_filters],
+            "priorities": [_enum_value(priority) for priority in priority_filters],
+            "team_levels": team_level_filters,
+            "sla_statuses": sla_filters,
+            "assigned_to_ids": assigned_to_filters,
+            "categories": [_enum_value(category) for category in category_filters],
+            "created_from": created_from_dt.isoformat() if created_from_dt else None,
+            "created_to": created_to_dt.isoformat() if created_to_dt else None,
+        }
+
+        def serialize_ticket(ticket: TicketHistory) -> Dict[str, Any]:
+            sla_tracker = sla_by_ticket.get(ticket.id)
+            active_session = active_session_by_ticket.get(ticket.id)
+            attachments = attachments_by_ticket.get(ticket.redmine_ticket_id, [])
+
+            return {
+                "id": ticket.id,
+                "redmine_ticket_id": ticket.redmine_ticket_id,
+                "subject": ticket.subject,
+                "description": ticket.description,
+                "attachments": attachments,
+                "priority": _enum_value(ticket.priority),
+                "status": _enum_value(ticket.status),
+                "requester_name": ticket.requester_name,
+                "sla_tracker": {
+                    "id": sla_tracker.id,
+                    "status": _enum_value(sla_tracker.status),
+                    "time_remaining_minutes": sla_tracker.calculate_time_remaining("resolution"),
+                    "completion_percentage": sla_tracker.get_completion_percentage("resolution"),
+                    "paused": sla_tracker.paused,
+                    "resolution_deadline": sla_tracker.resolution_deadline.isoformat()
+                    if sla_tracker.resolution_deadline
+                    else None,
+                }
+                if sla_tracker
+                else None,
+                "category": _enum_value(ticket.category) if ticket.category else None,
+                "complexity": _enum_value(ticket.complexity) if ticket.complexity else None,
+                "team_level": ticket.team_level,
+                "assigned_to_id": ticket.assigned_to_id,
+                "assigned_to": {
+                    "id": ticket.assigned_to.id,
+                    "name": ticket.assigned_to.name,
+                }
+                if ticket.assigned_to
+                else None,
+                "sla_breached": ticket.sla_breached,
+                "created_at": ticket.created_at.isoformat() if ticket.created_at else None,
+                "resolved_at": ticket.resolved_at.isoformat() if ticket.resolved_at else None,
+                "last_work_session_at": ticket.last_work_session_at.isoformat()
+                if getattr(ticket, "last_work_session_at", None)
+                else None,
+                "total_work_minutes": int(ticket.total_work_minutes or 0),
+                "total_waiting_minutes": int(ticket.total_waiting_minutes or 0),
+                "total_idle_minutes": int(getattr(ticket, "total_idle_minutes", 0) or 0),
+                "work_efficiency_percent": round(ticket.work_efficiency_percent, 2)
+                if ticket.work_efficiency_percent is not None
+                else None,
+                "resolution_notes": ticket.resolution_notes,
+                "active_session": {
+                    "id": active_session.id,
+                    "type": _enum_value(active_session.session_type),
+                    "team_member_id": active_session.team_member_id,
+                    "started_at": active_session.started_at.isoformat()
+                    if active_session.started_at
+                    else None,
+                }
+                if active_session
+                else None,
+                "work_summary": work_summaries_by_ticket.get(ticket.id),
+                "redmine_url": ticket.redmine_url,
+            }
+
+        return {
+            "tickets": [serialize_ticket(ticket) for ticket in tickets],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "filters": applied_filter_summary,
+            "saved_filter": saved_filters_applied,
+            "status_breakdown": status_breakdown,
+            "priority_breakdown": priority_breakdown,
+        }
+
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"❌ Failed to fetch tickets: {e}")
+        logger.exception("❌ Failed to fetch tickets")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/v1/tickets/{ticket_id}", tags=["Tickets"])
 async def get_ticket(
     ticket_id: int,
-    user: User = Depends(get_current_user),
-    request: Request = None,
-    db: Session = Depends(get_db)
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """Get single ticket - Requires: Any authenticated user"""
-    log_request(logger, request, user.id, f"GET /api/v1/tickets/{ticket_id}")
+    """Return a single ticket with full context."""
+    log_request(logger, request, current_user.id, f"GET /api/v1/tickets/{ticket_id}")
     try:
         ticket = db.query(TicketHistory).filter(TicketHistory.id == ticket_id).first()
 
         if not ticket:
             raise HTTPException(status_code=404, detail="Ticket not found")
 
+        if current_user.role == UserRole.VIEWER:
+            team_member = (
+                db.query(TeamMember).filter(TeamMember.user_id == current_user.id).first()
+            )
+            if not team_member:
+                raise HTTPException(status_code=403, detail="Access denied")
+
+            is_assigned = ticket.assigned_to_id == team_member.id
+            is_collaborating = (
+                db.query(TicketCollaboration)
+                .filter(
+                    TicketCollaboration.ticket_id == ticket.id,
+                    TicketCollaboration.team_member_id == team_member.id,
+                    TicketCollaboration.is_active == True,  # noqa: E712
+                )
+                .first()
+            )
+
+            if not (is_assigned or is_collaborating):
+                raise HTTPException(status_code=403, detail="Access denied")
+
+        sla_tracker = db.query(SLATracker).filter(SLATracker.ticket_id == ticket.id).first()
+        comments = (
+            db.query(TicketComment)
+            .filter(TicketComment.ticket_id == ticket.id)
+            .order_by(TicketComment.created_at.asc())
+            .all()
+        )
+
+        redmine_service = RedmineService()
+        issue = redmine_service.get_issue(ticket.redmine_ticket_id)
+        attachments = issue.get("attachments", []) if issue else []
+        if issue and not ticket.requester_name:
+            author = issue.get("author") or {}
+            author_name = author.get("name")
+            if author_name:
+                ticket.requester_name = author_name
+                try:
+                    db.commit()
+                except Exception as commit_error:
+                    db.rollback()
+                    logger.warning(f"⚠️ Failed to update requester name: {commit_error}")
+
+        work_summary = build_work_summary(db, ticket.id)
+        active_session = work_summary.get("active_session") if work_summary else None
+
         return {
-            "success": True,
-            "ticket": {
-                "id": ticket.id,
-                "redmine_ticket_id": ticket.redmine_ticket_id,
-                "subject": ticket.subject,
-                "description": ticket.description,
-                "status": ticket.status.value,
-                "priority": ticket.priority.value,
-                "category": ticket.category.value if ticket.category else None,
-                "complexity": ticket.complexity.value if ticket.complexity else None,
-                "assigned_to_id": ticket.assigned_to_id,
-                "team_level": ticket.team_level,
-                "sla_breached": ticket.sla_breached,
-                "ai_analysis": ticket.ai_analysis,
-                "created_at": ticket.created_at.isoformat() if ticket.created_at else None,
-                "resolved_at": ticket.resolved_at.isoformat() if ticket.resolved_at else None
+            "id": ticket.id,
+            "redmine_ticket_id": ticket.redmine_ticket_id,
+            "subject": ticket.subject,
+            "description": ticket.description,
+            "attachments": attachments,
+            "priority": _enum_value(ticket.priority),
+            "status": _enum_value(ticket.status),
+            "category": _enum_value(ticket.category) if ticket.category else None,
+            "complexity": _enum_value(ticket.complexity) if ticket.complexity else None,
+            "team_level": ticket.team_level,
+            "assigned_to_id": ticket.assigned_to_id,
+            "assigned_to": {
+                "id": ticket.assigned_to.id,
+                "name": ticket.assigned_to.name,
             }
+            if ticket.assigned_to
+            else None,
+            "sla_breached": ticket.sla_breached,
+            "requester_name": ticket.requester_name,
+            "resolution_notes": ticket.resolution_notes,
+            "ai_analysis": ticket.ai_analysis,
+            "created_at": ticket.created_at.isoformat() if ticket.created_at else None,
+            "updated_at": ticket.updated_at.isoformat() if ticket.updated_at else None,
+            "resolved_at": ticket.resolved_at.isoformat() if ticket.resolved_at else None,
+            "redmine_url": ticket.redmine_url,
+            "sla_tracker": {
+                "id": sla_tracker.id,
+                "status": _enum_value(sla_tracker.status),
+                "time_remaining_minutes": sla_tracker.calculate_time_remaining("resolution"),
+                "completion_percentage": sla_tracker.get_completion_percentage("resolution"),
+                "paused": sla_tracker.paused,
+                "resolution_deadline": sla_tracker.resolution_deadline.isoformat()
+                if sla_tracker.resolution_deadline
+                else None,
+            }
+            if sla_tracker
+            else None,
+            "comments": [
+                {
+                    "id": comment.id,
+                    "ticket_id": comment.ticket_id,
+                    "author_id": comment.author_id,
+                    "author_name": comment.author.name if comment.author else None,
+                    "content": comment.content,
+                    "comment_type": _enum_value(comment.comment_type),
+                    "created_at": comment.created_at.isoformat() if comment.created_at else None,
+                    "updated_at": comment.updated_at.isoformat() if comment.updated_at else None,
+                    "edited": comment.is_edited,
+                }
+                for comment in comments
+            ],
+            "work_summary": work_summary,
+            "active_session": active_session,
         }
 
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"❌ Failed to fetch ticket: {e}")
+        logger.exception("❌ Failed to fetch ticket")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/v1/tickets/process", tags=["Tickets"])
@@ -664,9 +1253,92 @@ async def process_ticket(
     ticket_data: dict = None,
     db: Session = Depends(get_db)
 ):
-    """Process new ticket from Redmine - Requires: Any authenticated user"""
+    """
+    Process tickets from Redmine - Requires: Any authenticated user
+
+    If ticket_data is provided: Process that specific ticket
+    If no ticket_data: Auto-assign unassigned tickets (scheduler mode)
+    """
     log_request(logger, request, user.id, "POST /api/v1/tickets/process")
     try:
+        # SCHEDULER MODE: No data provided, auto-assign unassigned tickets
+        if ticket_data is None:
+            logger.info("🔄 Scheduler mode: Auto-assigning unassigned tickets...")
+            processed_count = 0
+            assigned_count = 0
+
+            # Find all NEW tickets that need assignment
+            unassigned_tickets = db.query(TicketHistory).filter(
+                TicketHistory.status == TicketStatus.NEW,
+                TicketHistory.assigned_to_id == None
+            ).limit(50).all()
+
+            logger.info(f"📋 Found {len(unassigned_tickets)} unassigned tickets")
+
+            for ticket in unassigned_tickets:
+                try:
+                    # Find best assignee based on workload
+                    team_level = ticket.team_level or "L1"
+
+                    # Get all active team members for this level
+                    members = db.query(TeamMember).filter(
+                        TeamMember.team_level == team_level,
+                        TeamMember.active == True
+                    ).all()
+
+                    if not members:
+                        logger.warning(f"⚠️ No active {team_level} members available")
+                        processed_count += 1
+                        continue
+
+                    # Use smart routing with multi-factor scoring
+                    best_assignee, confidence, reasons = smart_route_ticket(
+                        ticket=ticket,
+                        available_members=members,
+                        db=db,
+                        ticket_category=ticket.category.value if ticket.category else None
+                    )
+
+                    if not best_assignee:
+                        logger.warning(f"⚠️ No available {team_level} member for ticket #{ticket.id}: {', '.join(reasons)}")
+                        processed_count += 1
+                        continue
+
+                    logger.info(f"🎯 Smart routing selected {best_assignee.name} (confidence: {confidence:.2f}): {', '.join(reasons)}")
+
+                    # Assign ticket
+                    ticket.assigned_to_id = best_assignee.id
+                    ticket.status = TicketStatus.ASSIGNED
+                    ticket.assigned_at = datetime.now(timezone.utc)
+
+                    db.commit()
+                    assigned_count += 1
+
+                    # Get current workload for logging
+                    current_workload = db.query(TicketHistory).filter(
+                        TicketHistory.assigned_to_id == best_assignee.id,
+                        TicketHistory.status.in_([TicketStatus.ASSIGNED, TicketStatus.IN_PROGRESS])
+                    ).count()
+
+                    logger.info(f"✅ Assigned ticket #{ticket.id} to {best_assignee.name} (workload: {current_workload}/{best_assignee.max_tickets})")
+
+                    processed_count += 1
+
+                except Exception as e:
+                    logger.error(f"❌ Failed to assign ticket #{ticket.id}: {e}")
+                    db.rollback()
+                    continue
+
+            logger.info(f"✅ Scheduler processed {processed_count} tickets, assigned {assigned_count}")
+
+            return {
+                "success": True,
+                "processed": processed_count,
+                "assigned": assigned_count,
+                "message": "Ticket processing complete"
+            }
+
+        # MANUAL MODE: Process specific ticket with provided data
         # Create ticket
         ticket = TicketHistory(
             redmine_ticket_id=ticket_data.get("redmine_ticket_id"),
@@ -679,7 +1351,7 @@ async def process_ticket(
         )
 
         # AI Analysis (optional)
-        llm_service = SimpleLLMService()
+        llm_service = EnhancedLLMService()
         analysis = llm_service.analyze_ticket(ticket_data)
 
         if analysis.get("category"):
@@ -796,6 +1468,7 @@ async def resolve_ticket(
 @app.get("/api/v1/tickets/{ticket_id}/comments", tags=["Comments"])
 async def get_comments(
     ticket_id: int,
+    comment_type: Optional[str] = None,
     user: User = Depends(get_current_user),
     request: Request = None,
     db: Session = Depends(get_db)
@@ -803,21 +1476,30 @@ async def get_comments(
     """Get ticket comments - Requires: Any authenticated user"""
     log_request(logger, request, user.id, f"GET /api/v1/tickets/{ticket_id}/comments")
     try:
-        comments = db.query(TicketComment).filter(
-            TicketComment.ticket_id == ticket_id
-        ).order_by(TicketComment.created_at).all()
+        query = db.query(TicketComment).filter(TicketComment.ticket_id == ticket_id)
+        if comment_type:
+            try:
+                comment_enum = CommentType(comment_type)
+                query = query.filter(TicketComment.comment_type == comment_enum)
+            except ValueError:
+                pass
+
+        comments = query.order_by(TicketComment.created_at.asc()).all()
 
         return {
-            "success": True,
-            "count": len(comments),
+            "ticket_id": ticket_id,
+            "total": len(comments),
             "comments": [
                 {
                     "id": c.id,
+                    "ticket_id": c.ticket_id,
                     "content": c.content,
-                    "comment_type": c.comment_type.value,
+                    "comment_type": _enum_value(c.comment_type),
                     "author_id": c.author_id,
+                    "author_name": c.author.name if c.author else None,
                     "created_at": c.created_at.isoformat() if c.created_at else None,
-                    "is_edited": c.is_edited
+                    "updated_at": c.updated_at.isoformat() if c.updated_at else None,
+                    "edited": c.is_edited
                 }
                 for c in comments
             ]
@@ -830,19 +1512,26 @@ async def get_comments(
 @app.post("/api/v1/tickets/{ticket_id}/comments", tags=["Comments"])
 async def add_comment(
     ticket_id: int,
+    content: str = Query(..., min_length=1),
+    author_id: int = Query(..., ge=1),
+    comment_type: str = Query("public"),
     user: User = Depends(get_current_user),
     request: Request = None,
-    comment_data: dict = None,
     db: Session = Depends(get_db)
 ):
     """Add comment to ticket - Requires: Any authenticated user"""
     log_request(logger, request, user.id, f"POST /api/v1/tickets/{ticket_id}/comments")
     try:
+        try:
+            comment_enum = CommentType(comment_type)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid comment_type")
+
         comment = TicketComment(
             ticket_id=ticket_id,
-            author_id=comment_data.get("author_id"),
-            content=comment_data.get("content"),
-            comment_type=CommentType(comment_data.get("comment_type", "public"))
+            author_id=author_id,
+            content=content,
+            comment_type=comment_enum
         )
 
         db.add(comment)
@@ -853,8 +1542,15 @@ async def add_comment(
 
         return {
             "success": True,
-            "comment_id": comment.id,
-            "message": "Comment added successfully"
+            "comment": {
+                "id": comment.id,
+                "ticket_id": comment.ticket_id,
+                "author_id": comment.author_id,
+                "author_name": comment.author.name if comment.author else None,
+                "content": comment.content,
+                "comment_type": _enum_value(comment.comment_type),
+                "created_at": comment.created_at.isoformat() if comment.created_at else None,
+            }
         }
 
     except Exception as e:
@@ -865,9 +1561,9 @@ async def add_comment(
 @app.put("/api/v1/comments/{comment_id}", tags=["Comments"])
 async def update_comment(
     comment_id: int,
+    content: str = Query(..., min_length=1),
     user: User = Depends(get_current_user),
     request: Request = None,
-    content: str = None,
     db: Session = Depends(get_db)
 ):
     """Update comment - Requires: Any authenticated user"""
@@ -883,10 +1579,21 @@ async def update_comment(
         comment.updated_at = datetime.now(timezone.utc)
 
         db.commit()
+        db.refresh(comment)
 
         return {
             "success": True,
-            "message": "Comment updated successfully"
+            "comment": {
+                "id": comment.id,
+                "ticket_id": comment.ticket_id,
+                "author_id": comment.author_id,
+                "author_name": comment.author.name if comment.author else None,
+                "content": comment.content,
+                "comment_type": _enum_value(comment.comment_type),
+                "created_at": comment.created_at.isoformat() if comment.created_at else None,
+                "updated_at": comment.updated_at.isoformat() if comment.updated_at else None,
+                "edited": comment.is_edited
+            }
         }
 
     except HTTPException:
@@ -911,12 +1618,16 @@ async def delete_comment(
         if not comment:
             raise HTTPException(status_code=404, detail="Comment not found")
 
+        ticket_id = comment.ticket_id
+
         db.delete(comment)
         db.commit()
 
         return {
             "success": True,
-            "message": "Comment deleted successfully"
+            "message": "Comment deleted successfully",
+            "comment_id": comment_id,
+            "ticket_id": ticket_id
         }
 
     except HTTPException:
@@ -925,6 +1636,23 @@ async def delete_comment(
         db.rollback()
         logger.error(f"❌ Failed to delete comment: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.websocket("/ws/ticket/{ticket_id}")
+async def ticket_websocket(websocket: WebSocket, ticket_id: str):
+    """WebSocket endpoint for real-time ticket collaboration updates."""
+    await ws_manager.connect(websocket, ticket_id)
+    try:
+        while True:
+            message = await websocket.receive_text()
+            payload = {
+                "type": "message",
+                "ticket_id": ticket_id,
+                "message": message,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+            await ws_manager.broadcast(ticket_id, payload)
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket, ticket_id)
 
 # ============================================================================
 # WORK SESSION ENDPOINTS (CRITICAL FEATURE)
@@ -1045,8 +1773,7 @@ async def pause_work_session(
     ticket_id: int,
     user: User = Depends(get_current_user),
     request: Request = None,
-    reason: str = None,
-    notes: str = None,
+    payload: WorkPauseRequest = None,
     db: Session = Depends(get_db)
 ):
     """
@@ -1060,6 +1787,19 @@ async def pause_work_session(
     """
     log_request(logger, request, user.id, f"POST /api/v1/tickets/{ticket_id}/work/pause")
     try:
+        if not payload:
+            raise HTTPException(status_code=400, detail="Pause request payload is required")
+
+        reason = (payload.reason or "").strip()
+        notes = payload.notes
+
+        valid_reasons = {s.value for s in WAITING_SESSION_TYPES}
+        if reason not in valid_reasons:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid pause reason '{payload.reason}'. Expected one of {sorted(valid_reasons)}"
+            )
+
         now = datetime.now(timezone.utc)
 
         ticket = db.query(TicketHistory).filter(TicketHistory.id == ticket_id).first()

@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     # API Gateway base URL for inter-service communication
     API_GATEWAY_URL: str = os.getenv("API_GATEWAY_URL", "http://kong-gateway:8000")
 
+    # Service account credentials for inter-service auth
+    SERVICE_USERNAME: str = os.getenv("SERVICE_USERNAME", "scheduler_service")
+    SERVICE_PASSWORD: str = os.getenv("SERVICE_PASSWORD", "scheduler_service_password_2025")
+
     # Job intervals (in minutes)
     TICKET_PROCESSING_INTERVAL: int = int(os.getenv("TICKET_PROCESSING_INTERVAL", "2"))
     SLA_CHECK_INTERVAL: int = int(os.getenv("SLA_CHECK_INTERVAL", "1"))
@@ -60,6 +64,41 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 # Initialize APScheduler
 scheduler = AsyncIOScheduler()
+
+# Service authentication token cache
+_service_token = None
+_token_expiry = None
+
+async def get_service_token() -> str:
+    """Get or refresh the service account authentication token"""
+    global _service_token, _token_expiry
+
+    # Check if we have a valid cached token
+    if _service_token and _token_expiry and datetime.now(timezone.utc) < _token_expiry:
+        return _service_token
+
+    # Get new token
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.post(
+                f"http://auth-service:8001/api/v1/auth/login",
+                json={
+                    "username": settings.SERVICE_USERNAME,
+                    "password": settings.SERVICE_PASSWORD
+                }
+            )
+            if response.status_code == 200:
+                data = response.json()
+                _service_token = data['access_token']
+                # Token expires in 30 minutes, refresh after 25 minutes
+                _token_expiry = datetime.now(timezone.utc) + timedelta(minutes=25)
+                return _service_token
+            else:
+                logger.error(f"Failed to get service token: {response.status_code} {response.text}")
+                return None
+    except Exception as e:
+        logger.error(f"Error getting service token: {e}")
+        return None
 
 def get_db():
     db = SessionLocal()
@@ -132,10 +171,17 @@ async def process_new_tickets_job():
     try:
         logger.info("🔄 [Job 1/9] Running scheduled ticket processing...")
 
+        token = await get_service_token()
+        if not token:
+            raise Exception("Failed to obtain service authentication token")
+
         async with httpx.AsyncClient(timeout=30.0) as client:
             response = await client.post(
                 f"{settings.API_GATEWAY_URL}/api/v1/tickets/process",
-                headers={"Content-Type": "application/json"}
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {token}"
+                }
             )
 
             if response.status_code == 200:
@@ -185,11 +231,18 @@ async def check_sla_status_job():
     try:
         logger.info("⏱️  [Job 2/9] Running scheduled SLA checks...")
 
+        token = await get_service_token()
+        if not token:
+            raise Exception("Failed to obtain service authentication token")
+
         async with httpx.AsyncClient(timeout=30.0) as client:
             # Get all at-risk tickets to trigger SLA calculation
             response = await client.get(
                 f"{settings.API_GATEWAY_URL}/api/v1/sla/at-risk",
-                headers={"Content-Type": "application/json"}
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {token}"
+                }
             )
 
             if response.status_code == 200:
@@ -240,11 +293,16 @@ async def update_workload_cache_job():
     try:
         logger.debug("♻️  [Job 3/9] Updating workload cache...")
 
+        
+        token = await get_service_token()
+        if not token:
+            raise Exception("Failed to obtain service authentication token")
+
         async with httpx.AsyncClient(timeout=30.0) as client:
             # Get all team members
             response = await client.get(
                 f"{settings.API_GATEWAY_URL}/api/v1/team/members",
-                headers={"Content-Type": "application/json"}
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
             )
 
             if response.status_code == 200:
@@ -258,7 +316,7 @@ async def update_workload_cache_job():
                         try:
                             workload_response = await client.get(
                                 f"{settings.API_GATEWAY_URL}/api/v1/workload/{member['id']}",
-                                headers={"Content-Type": "application/json"}
+                                headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
                             )
                             if workload_response.status_code == 200:
                                 updated_count += 1
@@ -310,11 +368,16 @@ async def send_daily_summary_job():
     try:
         logger.info("📊 [Job 4/9] Generating daily summary...")
 
+        
+        token = await get_service_token()
+        if not token:
+            raise Exception("Failed to obtain service authentication token")
+
         async with httpx.AsyncClient(timeout=30.0) as client:
             # Get dashboard metrics which includes daily stats
             response = await client.get(
                 f"{settings.API_GATEWAY_URL}/api/v1/analytics/dashboard",
-                headers={"Content-Type": "application/json"}
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
             )
 
             if response.status_code == 200:
@@ -364,11 +427,16 @@ async def check_capacity_alerts_job():
     try:
         logger.debug("🔔 [Job 5/9] Checking capacity alerts...")
 
+        
+        token = await get_service_token()
+        if not token:
+            raise Exception("Failed to obtain service authentication token")
+
         async with httpx.AsyncClient(timeout=30.0) as client:
             # Check workload distribution
             response = await client.get(
                 f"{settings.API_GATEWAY_URL}/api/v1/workload/distribution",
-                headers={"Content-Type": "application/json"}
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
             )
 
             if response.status_code == 200:
@@ -423,11 +491,16 @@ async def retrain_ml_models_job():
     try:
         logger.info("🎓 [Job 6/9] Running scheduled ML model retraining...")
 
+        
+        token = await get_service_token()
+        if not token:
+            raise Exception("Failed to obtain service authentication token")
+
         async with httpx.AsyncClient(timeout=120.0) as client:
             # Trigger ML model training
             response = await client.post(
                 f"{settings.API_GATEWAY_URL}/api/v1/analytics/ml/train",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
                 json={"force_retrain": False}
             )
 
@@ -478,11 +551,16 @@ async def sync_redmine_statuses_job():
     try:
         logger.info("🔄 [Job 7/9] Syncing ticket statuses with Redmine...")
 
+        
+        token = await get_service_token()
+        if not token:
+            raise Exception("Failed to obtain service authentication token")
+
         async with httpx.AsyncClient(timeout=60.0) as client:
             # Trigger Redmine sync
             response = await client.post(
                 f"{settings.API_GATEWAY_URL}/api/v1/integration/redmine/sync-statuses",
-                headers={"Content-Type": "application/json"}
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
             )
 
             if response.status_code == 200:

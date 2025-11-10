@@ -23,7 +23,6 @@ Usage:
         ...
 """
 
-import os
 import json
 import traceback
 from datetime import datetime, timezone
@@ -36,14 +35,15 @@ from jose import JWTError, jwt
 from loguru import logger as loguru_logger
 from pydantic import BaseModel
 import sys
+from shared.core.config import settings
 
 
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
 
-JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "dev-secret-key-change-in-production-minimum-32-characters-required")
-JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
+JWT_SECRET_KEY = settings.JWT_SECRET_KEY
+JWT_ALGORITHM = settings.JWT_ALGORITHM
 
 security = HTTPBearer(auto_error=False)
 
@@ -263,6 +263,11 @@ async def get_current_user(
     """
     token = None
 
+    logger_instance = loguru_logger.bind(request_id="AUTH", user_id="SYSTEM")
+    logger_instance.info(
+        f"Auth header received? {bool(authorization)} | bearer dependency provided? {bool(credentials)} | header value: {authorization if authorization else 'None'}"
+    )
+
     # Try to get token from Bearer scheme
     if credentials:
         token = credentials.credentials
@@ -271,6 +276,7 @@ async def get_current_user(
         token = authorization.replace("Bearer ", "")
 
     if not token:
+        logger_instance.warning("Missing bearer token in request headers")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Not authenticated - no token provided",

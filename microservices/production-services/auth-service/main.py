@@ -94,6 +94,12 @@ class PasswordChange(BaseModel):
     new_password: str
 
 
+class AdminPasswordReset(BaseModel):
+    """Admin-triggered password reset"""
+    new_password: str
+    force_change: bool = True
+
+
 # ============================================================================
 # FASTAPI APP
 # ============================================================================
@@ -334,6 +340,46 @@ async def change_password(
         db.rollback()
         log_error(logger, request, current_user.id, e, "Password change failed")
         raise HTTPException(status_code=500, detail="Password change failed")
+
+
+@router.post("/users/{user_id}/reset-password")
+async def admin_reset_password(
+    user_id: int,
+    payload: AdminPasswordReset,
+    request: Request,
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Admin/Super Admin password reset endpoint."""
+    if current_user.role not in {UserRole.ADMIN, UserRole.SUPER_ADMIN}:
+        raise HTTPException(status_code=403, detail="Insufficient permissions")
+
+    log_request(logger, request, current_user.id, f"Admin password reset for user {user_id}")
+
+    try:
+        target_user = db.query(User).filter(User.id == user_id).first()
+        if not target_user:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        target_user.hashed_password = hash_password(payload.new_password)
+        target_user.force_password_change = payload.force_change
+        target_user.updated_at = datetime.now(timezone.utc)
+
+        db.commit()
+
+        return {
+            "success": True,
+            "message": f"Password reset for user {target_user.username}",
+            "user_id": target_user.id,
+            "force_password_change": target_user.force_password_change,
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        log_error(logger, request, current_user.id, e, "Admin password reset failed")
+        raise HTTPException(status_code=500, detail="Password reset failed")
 
 
 @router.get("/users", response_model=list[UserResponse])

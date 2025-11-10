@@ -28,6 +28,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic_settings import BaseSettings
 
 # Add shared module to path
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+SHARED_PATH = os.path.abspath(os.path.join(CURRENT_DIR, "..", "..", "shared"))
+if SHARED_PATH not in sys.path:
+    sys.path.append(SHARED_PATH)
 
 # Import shared auth and logging utilities
 from shared.auth_utils import (
@@ -365,6 +369,37 @@ app.add_middleware(
 async def health_check():
     return {"service": settings.SERVICE_NAME, "status": "healthy", "timestamp": datetime.now(timezone.utc).isoformat()}
 
+
+def _serialize_sla_tracker(tracker: "SLATracker") -> Dict[str, Any]:
+    """Convert tracker to API payload compatible with monolith."""
+    response_remaining = tracker.calculate_time_remaining("response")
+    resolution_remaining = tracker.calculate_time_remaining("resolution")
+    completion = tracker.get_completion_percentage("resolution")
+
+    return {
+        "id": tracker.id,
+        "ticket_id": tracker.ticket_id,
+        "policy_id": tracker.policy_id,
+        "status": tracker.status.value if tracker.status else None,
+        "response_deadline": tracker.response_deadline.isoformat() if tracker.response_deadline else None,
+        "resolution_deadline": tracker.resolution_deadline.isoformat() if tracker.resolution_deadline else None,
+        "response_remaining_minutes": response_remaining,
+        "resolution_remaining_minutes": resolution_remaining,
+        "time_remaining_minutes": resolution_remaining,
+        "completion_percentage": round(completion, 2) if completion is not None else None,
+        "response_breached": tracker.response_breached,
+        "resolution_breached": tracker.resolution_breached,
+        "paused": tracker.paused,
+        "total_paused_minutes": tracker.total_paused_minutes,
+    }
+
+
+def _get_tracker_or_404(db: Session, ticket_id: int) -> "SLATracker":
+    tracker = db.query(SLATracker).filter(SLATracker.ticket_id == ticket_id).first()
+    if not tracker:
+        raise HTTPException(status_code=404, detail="SLA tracker not found")
+    return tracker
+
 @app.get("/api/v1/sla/policies", tags=["SLA"])
 async def get_policies(
     user: User = Depends(get_current_user),
@@ -470,30 +505,38 @@ async def get_sla_status(
     """Get SLA status for ticket - Requires: Any authenticated user"""
     log_request(logger, request, user.id, f"GET /api/v1/sla/tracker/{ticket_id}")
     try:
-        tracker = db.query(SLATracker).filter(SLATracker.ticket_id == ticket_id).first()
-        if not tracker:
-            raise HTTPException(status_code=404, detail="SLA tracker not found")
-
-        now = datetime.now(timezone.utc)
-        time_remaining = int((tracker.resolution_deadline - now).total_seconds() / 60)
-
+        tracker = _get_tracker_or_404(db, ticket_id)
         return {
             "success": True,
-            "sla": {
-                "status": tracker.status.value,
-                "response_deadline": tracker.response_deadline.isoformat(),
-                "resolution_deadline": tracker.resolution_deadline.isoformat(),
-                "time_remaining_minutes": time_remaining,
-                "response_breached": tracker.response_breached,
-                "resolution_breached": tracker.resolution_breached,
-                "paused": tracker.paused
-            }
+            "sla": _serialize_sla_tracker(tracker)
         }
 
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"❌ Failed to get SLA status: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/v1/sla/status/{ticket_id}", tags=["SLA"])
+async def get_sla_status_legacy(
+    ticket_id: int,
+    user: User = Depends(get_current_user),
+    request: Request = None,
+    db: Session = Depends(get_db)
+):
+    """
+    Legacy alias used by the frontend (monolith compatibility).
+    Returns the tracker payload without wrapping it.
+    """
+    log_request(logger, request, user.id, f"GET /api/v1/sla/status/{ticket_id}")
+    try:
+        tracker = _get_tracker_or_404(db, ticket_id)
+        return _serialize_sla_tracker(tracker)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"❌ Failed to get SLA status (legacy): {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/v1/sla/at-risk", tags=["SLA"])

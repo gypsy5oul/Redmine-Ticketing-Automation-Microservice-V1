@@ -24,6 +24,7 @@ COPY shared /app/shared
 
 # Copy application code
 COPY production-services/ticket-service/main.py .
+COPY production-services/ticket-service/smart_routing.py .
 
 # Expose the service port
 EXPOSE 8002

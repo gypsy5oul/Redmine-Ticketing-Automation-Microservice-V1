@@ -24,7 +24,7 @@ from typing import Optional, List, Dict, Any
 from contextlib import contextmanager
 
 # FastAPI
-from fastapi import FastAPI, Depends, HTTPException, status, Request
+from fastapi import FastAPI, Depends, HTTPException, status, Request, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings
@@ -383,91 +383,6 @@ def get_password_hash(password: str) -> str:
     """Hash password"""
     return pwd_context.hash(password)
 
-def decode_token(token: str) -> Dict[str, Any]:
-    """
-    Decode and validate JWT token
-
-    Args:
-        token: JWT token string
-
-    Returns:
-        Token payload
-
-    Raises:
-        JWTError: If token is invalid
-    """
-    try:
-        payload = jwt.decode(
-            token,
-            settings.JWT_SECRET_KEY,
-            algorithms=[settings.JWT_ALGORITHM]
-        )
-        return payload
-    except JWTError as e:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Could not validate credentials",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-async def get_current_user(
-    token: str = Depends(lambda: None),
-    db: Session = Depends(get_db)
-) -> User:
-    """
-    Get current user from JWT token
-
-    Args:
-        token: JWT token from Authorization header
-        db: Database session
-
-    Returns:
-        Current user
-
-    Raises:
-        HTTPException: If token is invalid or user not found
-    """
-    if not token:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Not authenticated",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    payload = decode_token(token)
-    username: str = payload.get("sub")
-
-    if username is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Could not validate credentials"
-        )
-
-    user = db.query(User).filter(User.username == username).first()
-
-    if user is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User not found"
-        )
-
-    if not user.active:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Inactive user"
-        )
-
-    return user
-
-async def require_admin(current_user: User = Depends(get_current_user)) -> User:
-    """Require ADMIN or SUPER_ADMIN role"""
-    if current_user.role not in [UserRole.ADMIN, UserRole.SUPER_ADMIN]:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only administrators can access this resource"
-        )
-    return current_user
-
 # ============================================================================
 # WORKLOAD MANAGER SERVICE
 # ============================================================================
@@ -528,6 +443,15 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def log_auth_header(request: Request, call_next):
+    auth_header = request.headers.get("authorization")
+    logger.info(
+        f"[AuthDebug] {request.method} {request.url.path} authorization header value: {auth_header!r}"
+    )
+    response = await call_next(request)
+    return response
 
 # ============================================================================
 # HEALTH CHECK

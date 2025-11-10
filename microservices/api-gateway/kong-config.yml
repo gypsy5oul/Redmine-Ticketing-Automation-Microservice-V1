@@ -124,6 +124,15 @@ services:
           - /api/v1/projects
         strip_path: false
 
+  # Notification Service (NEW)
+  - name: notification-service
+    url: http://notification-service:8012
+    routes:
+      - name: notification-routes
+        paths:
+          - /api/v1/notifications
+        strip_path: false
+
   # Additional Ticket Service Routes
   - name: ticket-service-work
     url: http://ticket-service:8002

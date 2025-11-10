@@ -1,4 +1,4 @@
-import axios, { AxiosInstance, AxiosError } from 'axios';
+import axios, { AxiosInstance, AxiosError, AxiosRequestConfig } from 'axios';
 import type {
   TeamLevel,
   TeamMember,
@@ -29,6 +29,15 @@ import type {
   ProjectDetailResponse,
 } from '@/types';
 import { CommentType } from '@/types';
+
+interface AuthenticatedRequestConfig extends AxiosRequestConfig {
+  skipAuthLogout?: boolean;
+  forceAuthLogout?: boolean;
+}
+interface ActiveSessionsResponse {
+  active_sessions: ActiveWorkSession[];
+  member_id?: number;
+}
 
 // Use relative URL since Nginx will proxy /api/ requests to backend
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
@@ -61,25 +70,38 @@ class APIClient {
     this.client.interceptors.response.use(
       (response) => response,
       (error: AxiosError) => {
-        if (error.response?.status === 401) {
+        const status = error.response?.status;
+        const requestConfig = error.config as AuthenticatedRequestConfig | undefined;
+        const skipAuthLogout = requestConfig?.skipAuthLogout;
+        const urlPath = requestConfig?.url ?? '';
+        const shouldForceLogout =
+          status === 401 &&
+          !skipAuthLogout &&
+          ((requestConfig?.forceAuthLogout ??
+            (urlPath.includes('/api/v1/auth/me') ||
+              urlPath.includes('/api/v1/auth/refresh') ||
+              urlPath.includes('/api/v1/auth/logout'))));
+
+        if (shouldForceLogout) {
           // Unauthorized - clear tokens and redirect to login
           localStorage.removeItem('access_token');
           localStorage.removeItem('refresh_token');
           localStorage.removeItem('user');
           window.location.href = '/login';
         }
+
         return Promise.reject(error);
       }
     );
   }
 
   // Generic HTTP methods
-  async get<T = any>(url: string, config?: any) {
+  async get<T = any>(url: string, config?: AuthenticatedRequestConfig) {
     const response = await this.client.get<T>(url.startsWith('/api') ? url : `/api/v1${url}`, config);
     return response;
   }
 
-  async post<T = any>(url: string, data?: any, config?: any) {
+  async post<T = any>(url: string, data?: any, config?: AuthenticatedRequestConfig) {
     const response = await this.client.post<T>(url.startsWith('/api') ? url : `/api/v1${url}`, data, config);
     return response;
   }
@@ -252,11 +274,20 @@ class APIClient {
     return response.data;
   }
 
-  async getActiveWorkSessions() {
-    const response = await this.client.get<{ active_sessions: ActiveWorkSession[]; member_id?: number }>(
-      '/api/v1/work/active'
-    );
-    return response.data;
+  async getActiveWorkSessions(): Promise<ActiveSessionsResponse> {
+    try {
+      const response = await this.get<ActiveSessionsResponse>(
+        '/api/v1/work/active',
+        { skipAuthLogout: true }
+      );
+      return response.data;
+    } catch (error) {
+      const axiosError = error as AxiosError;
+      if (axiosError.response?.status === 401) {
+        return { active_sessions: [] };
+      }
+      throw error;
+    }
   }
 
   async resolveTicket(ticketId: number, data: { resolution_notes: string; close_ticket?: boolean }) {
@@ -330,11 +361,17 @@ class APIClient {
   // Workload APIs
   async getWorkload(level?: string) {
     const params = level ? { level } : {};
-    const response = await this.client.get<{workload: WorkloadSummary[], count: number}>('/api/v1/workload', { params });
-    return response.data.workload.map((w) => ({
-      ...w,
-      team_level: w.team_level as TeamLevel,
-    }));
+    const response = await this.client.get<{ workload: any[]; count: number }>('/api/v1/workload', { params });
+
+    return response.data.workload.map((entry) => ({
+      member_id: entry.user_id,
+      member_name: entry.name,
+      team_level: entry.team_level as TeamLevel,
+      current_tickets: entry.current_tickets ?? 0,
+      max_tickets: entry.max_tickets ?? 0,
+      capacity_percentage: entry.utilization ?? 0,
+      is_available: entry.status === 'available',
+    })) as WorkloadSummary[];
   }
 
   async getCapacitySummary() {

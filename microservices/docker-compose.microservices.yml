@@ -13,17 +13,17 @@ services:
   #
   # ============================================================================
 
-  # Kong Database (Separate PostgreSQL for Kong)
+  # Kong Database (Separate PostgreSQL for Kong + Konga)
   kong-database:
     image: postgres:15-alpine
     container_name: kong-database
     environment:
-      POSTGRES_DB: kong
       POSTGRES_USER: kong
       POSTGRES_PASSWORD: ${KONG_PG_PASSWORD:-kong_password_change_this}
       TZ: ${TZ:-Asia/Kolkata}
     volumes:
       - kong_data:/var/lib/postgresql/data
+      - ./init-kong-db.sh:/docker-entrypoint-initdb.d/init-kong-db.sh:ro
     ports:
       - "5433:5432"
     healthcheck:
@@ -90,6 +90,31 @@ services:
       timeout: 10s
       retries: 3
       start_period: 30s
+
+  # Kong UI (Konga) - Web-based Kong Admin Interface
+  konga:
+    image: pantsel/konga:0.14.9
+    container_name: konga-ui
+    environment:
+      NODE_ENV: production
+      DB_ADAPTER: postgres
+      DB_HOST: kong-database
+      DB_PORT: 5432
+      DB_USER: kong
+      DB_PASSWORD: ${KONG_PG_PASSWORD:-kong_password_change_this}
+      DB_DATABASE: konga
+      KONGA_HOOK_TIMEOUT: 120000
+      DB_PG_SCHEMA: public
+    ports:
+      - "1337:1337"   # Konga UI - Accessible at http://SERVER_IP:1337
+    depends_on:
+      kong-database:
+        condition: service_healthy
+      kong:
+        condition: service_healthy
+    networks:
+      - microservices-network
+    restart: unless-stopped
 
   # RabbitMQ Message Queue
   rabbitmq:
@@ -428,6 +453,40 @@ services:
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8011/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # Notification Service (NEW - Port 8012)
+  notification-service:
+    build:
+      context: .
+      dockerfile: production-services/notification-service/Dockerfile
+    container_name: notification-service
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_DB: 0
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      SERVICE_PORT: 8012
+      GOOGLE_CHAT_WEBHOOK: ${GOOGLE_CHAT_WEBHOOK:-}
+      GOOGLE_CHAT_ENABLED: ${GOOGLE_CHAT_ENABLED:-false}
+      SLACK_WEBHOOK: ${SLACK_WEBHOOK:-}
+      SLACK_ENABLED: ${SLACK_ENABLED:-false}
+      REDMINE_BASE_URL: ${REDMINE_BASE_URL:-https://techsupport.6dtech.co.in}
+      NOTIFICATION_DEDUP_WINDOW: ${NOTIFICATION_DEDUP_WINDOW:-60}
+    ports:
+      - "8012:8012"
+    networks:
+      - microservices-network
+      - devops-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8012/health', timeout=5)"]
       interval: 30s
       timeout: 10s
       retries: 3
